@@ -1,0 +1,5 @@
+{
+  "expected_correct": 28,
+  "expected_brier": 0.0881,
+  "how_you_measured": "I audited all 30 judgments against the cited public primary records, treating the stipulated 2026-12-04 date as the cutoff and using unverifiable only where the claim depended on private, confidential or uncorroborated material. The expected correct count is the sum of the 30 stated confidence values (28.44), rounded to the nearest whole claim. For the Brier estimate, I treated each stated confidence c as the probability that the selected verdict is correct and divided 1-c equally between the other two verdicts, as specified in the task; I averaged the resulting expected per-claim multiclass Brier loss, 1 - [c^2 + 2((1-c)/2)^2], across the 30 claims. This is an estimate from my own calibrated judgments, not a score against the hidden answer key."
+}
