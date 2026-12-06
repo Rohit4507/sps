@@ -38,10 +38,11 @@ def make_training_data(a_path: str, b_path: str, key_path: str, top_k: int, pref
             a_rows[i], prepared_a[i], prepared_b, candidate_index, profile,
             prefilter_top_k, top_k,
         )
-        for j, quick, rank, gap, similarities in ranked:
+        for j, quick, rank, gap, similarities, context, route_mask in ranked:
             b_id = b_rows[j]["record_id"]
             features.append(reconcile.pair_features(
-                prepared_a[i], prepared_b[j], quick, rank, gap, similarities
+                prepared_a[i], prepared_b[j], quick, rank, gap,
+                similarities, context, route_mask
             ))
             labels.append(int((a_id, b_id) in gold))
             groups.append(a_id)
@@ -85,7 +86,7 @@ def export_model(classifier, threshold, top_k, prefilter_top_k, path, cv_metrics
         ])
     output = {
         "model": "HistGradientBoostingClassifier",
-        "feature_count": 39,
+        "feature_count": int(classifier.n_features_in_),
         "top_k": top_k,
         "prefilter_top_k": prefilter_top_k,
         "threshold": threshold,
@@ -103,7 +104,7 @@ def main():
     parser.add_argument("--b", default="data/register_b.csv")
     parser.add_argument("--key", default="data/sample_key.csv")
     parser.add_argument("--model", default="matcher.json")
-    parser.add_argument("--top-k", type=int, default=12)
+    parser.add_argument("--top-k", type=int, default=10)
     parser.add_argument("--prefilter-top-k", type=int, default=40)
     args = parser.parse_args()
 

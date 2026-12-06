@@ -1,6 +1,6 @@
 {
-  "expected_precision": 0.9694,
-  "expected_recall": 0.8648,
-  "expected_f1": 0.9141,
-  "how_you_measured": "Grouped 5-fold out-of-fold validation by A record using all 50,000 B rows for candidate generation and the 2,500 distinct labeled A rows in sample_key.csv. The candidate ranker first shortlisted 40 blocked pairs using IDF-weighted word and character-trigram name/address similarities, then the classifier scored the best 12; threshold 0.48 was selected from pooled out-of-fold predictions. It returned 1,471 pairs, 1,426 correct, against 1,649 labeled pairs: precision 0.9694, recall 0.8648, F1 0.9141. Threshold selection on these folds can be mildly optimistic, and hidden-test performance may differ."
+  "expected_precision": 0.9729,
+  "expected_recall": 0.8708,
+  "expected_f1": 0.9190,
+  "how_you_measured": "Grouped 5-fold out-of-fold validation by A record using all 50,000 B rows for candidate generation and the 2,500 distinct labeled A rows in sample_key.csv. Candidates were blocked with name-token/prefix, exact-address, address-number, and exact-incorporation-date routes. The shortlist was reranked with IDF-weighted word and character-trigram name similarities plus address-token cosine; word- and character-channel within-query ranks/gaps and retrieval-route count were added to the portable classifier features. The classifier scored the best 10 of 40 shortlisted candidates. Threshold 0.45 was selected from pooled out-of-fold predictions. It returned 1,476 pairs, 1,436 correct, against 1,649 labeled pairs: precision 0.9729, recall 0.8708, F1 0.9190. Threshold selection on pooled folds can be mildly optimistic, and hidden-test performance may differ."
 }

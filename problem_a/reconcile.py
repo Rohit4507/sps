@@ -159,24 +159,38 @@ def build_candidate_index(b_rows):
     return name_tokens, prefixes, address_idx, address_tokens, exact_date
 
 
-def candidate_ids(row, index):
+def candidate_routes(row, index):
+    """Return each candidate's retrieval-route bitmask for pairwise learning."""
     name_tokens, prefixes, address_idx, address_tokens, exact_date = index
-    cand = set()
-    for t in set(tokens(row.get("name", ""))):
-        if len(t) >= 3 and t not in GENERIC_NAME_TOKENS:
-            cand.update(name_tokens.get(t, ()))
-        if len(t) >= 5 and t not in GENERIC_NAME_TOKENS:
-            cand.update(prefixes.get(t[:5], ()))
-    addr = norm_address(row.get("address_line", ""))
-    if addr:
-        cand.update(address_idx.get(addr, ()))
-        for t in set(tokens(row.get("address_line", ""))):
-            if len(t) >= 3:
-                cand.update(address_tokens.get(t, ()))
+    routes = defaultdict(int)
+
+    def mark(ids, route):
+        bit = 1 << route
+        for j in ids:
+            routes[j] |= bit
+
+    for token in set(tokens(row.get("name", ""))):
+        if len(token) >= 3 and token not in GENERIC_NAME_TOKENS:
+            mark(name_tokens.get(token, ()), 0)  # rare exact name token
+        if len(token) >= 5 and token not in GENERIC_NAME_TOKENS:
+            mark(prefixes.get(token[:5], ()), 1)  # five-character name prefix
+
+    address = norm_address(row.get("address_line", ""))
+    if address:
+        mark(address_idx.get(address, ()), 2)  # exact normalized address
+        for token in set(tokens(row.get("address_line", ""))):
+            if len(token) >= 3 and any(ch.isdigit() for ch in token):
+                mark(address_tokens.get(token, ()), 3)  # shared address number
+
     date = parse_date(row.get("incorporated", ""))
     if isinstance(date, dt.date):
-        cand.update(exact_date.get(date, ()))
-    return cand
+        mark(exact_date.get(date, ()), 4)  # exact incorporation date
+    return dict(routes)
+
+
+def candidate_ids(row, index):
+    """Compatibility helper returning just candidate record indices."""
+    return set(candidate_routes(row, index))
 
 
 def char_grams(value: str) -> set[str]:
@@ -264,26 +278,41 @@ def tfidf_similarities(a, b, profile):
 
 
 def rank_candidates(row, a, prepared_b, index, profile, prefilter_top_k, top_k):
-    """Baseline block, then IDF name/address cosine reranking of a small shortlist."""
-    candidates = candidate_ids(row, index)
+    """Block, rerank by IDF cosine, and retain within-shortlist channel context."""
+    candidates = candidate_routes(row, index)
     if not candidates:
         return []
     shortlist = heapq.nlargest(
         prefilter_top_k,
-        ((quick_score(a, prepared_b[j]), j) for j in candidates),
+        ((quick_score(a, prepared_b[j]), j, route_mask)
+         for j, route_mask in candidates.items()),
     )
     reranked = []
-    for baseline_score, j in shortlist:
+    for baseline_score, j, route_mask in shortlist:
         similarities = tfidf_similarities(a, prepared_b[j], profile)
         score = (2.0 * similarities[0] + 4.0 * similarities[1]
                  + 2.0 * similarities[2] + 3.0 * similarities[3])
-        reranked.append((score, j, similarities))
+        reranked.append((score, j, similarities, baseline_score, route_mask))
+
+    # EMM-style rank evidence per indexer: a strong candidate should be
+    # compared to its peers within this A record, not judged by its score alone.
+    channel_context = {}
+    for channel in range(2):  # word-name and char-name cosine
+        ordered = sorted(reranked, key=lambda item: (-item[2][channel], item[1]))
+        best = ordered[0][2][channel]
+        for channel_rank, item in enumerate(ordered, start=1):
+            channel_context[item[1], channel] = (channel_rank, best - item[2][channel])
+
     selected = heapq.nlargest(top_k, reranked, key=lambda item: (item[0], item[1]))
     if not selected:
         return []
     best_score = selected[0][0]
-    return [(j, score, rank, best_score - score, similarities)
-            for rank, (score, j, similarities) in enumerate(selected, start=1)]
+    output = []
+    for rank, (score, j, similarities, baseline_score, route_mask) in enumerate(selected, start=1):
+        context = [value for channel in range(2) for value in channel_context[j, channel]]
+        output.append((j, baseline_score, rank, best_score - score,
+                       similarities, context, route_mask))
+    return output
 
 
 def ratio(a: str, b: str) -> float:
@@ -292,7 +321,7 @@ def ratio(a: str, b: str) -> float:
     return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
 
 
-def pair_features(pa, pb, quick, rank, gap, similarities):
+def pair_features(pa, pb, quick, rank, gap, similarities, context, route_mask):
     """Compact feature vector used by the exported offline classifier."""
     at, bt = pa["tokens"], pb["tokens"]
     shared, union = at & bt, at | bt
@@ -336,6 +365,8 @@ def pair_features(pa, pb, quick, rank, gap, similarities):
         float(not bool(pa["name"])), float(not bool(pb["name"])),
         float(not bool(pa["address"])), float(not bool(pb["address"])),
         *similarities,
+        *context,
+        float(sum(bool(route_mask & (1 << route)) for route in range(5))),
     ]
 
 
@@ -371,8 +402,9 @@ def reconcile(a_path: str, b_path: str, output_path: str):
     for i, arow in enumerate(a_rows):
         ranked = rank_candidates(arow, prepared_a[i], prepared_b, index, profile,
                                  prefilter_top_k, top_k)
-        for j, quick, rank, gap, similarities in ranked:
-            features = pair_features(prepared_a[i], prepared_b[j], quick, rank, gap, similarities)
+        for j, quick, rank, gap, similarities, context, route_mask in ranked:
+            features = pair_features(prepared_a[i], prepared_b[j], quick, rank, gap,
+                                    similarities, context, route_mask)
             if predict_probability(features, model) >= threshold:
                 result.append((arow["record_id"], b_rows[j]["record_id"]))
     with open(output_path, "w", newline="", encoding="utf-8") as f:
