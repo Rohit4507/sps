@@ -12,7 +12,7 @@ import re
 import sys
 import unicodedata
 from pathlib import Path
-from collections import defaultdict
+from collections import Counter, defaultdict
 from functools import lru_cache
 
 TOKEN_RE = re.compile(r"[a-z0-9]+")
@@ -179,12 +179,18 @@ def candidate_ids(row, index):
     return cand
 
 
+def char_grams(value: str) -> set[str]:
+    padded = "  " + (value or "") + "  "
+    return {padded[i:i + 3] for i in range(len(padded) - 2)}
+
+
 def prepare(row):
     name_tokens = set(tokens(row.get("name", "")))
     useful = name_tokens - GENERIC_NAME_TOKENS
     date = parse_date(row.get("incorporated", ""))
     return {
         "name": norm_name(row.get("name", "")),
+        "name_grams": char_grams(norm_name(row.get("name", ""))),
         "tokens": name_tokens,
         "useful": useful,
         "prefixes": {t[:5] for t in useful if len(t) >= 5},
@@ -215,13 +221,78 @@ def quick_score(a, b):
             + 0.5 * same_city + 0.65 * same_date - 0.7 * jur_conflict)
 
 
+def build_tfidf_profile(prepared_a, prepared_b):
+    """Build compact word/character IDF norms for sparse cosine comparisons."""
+    n_docs = len(prepared_b)
+    name_df = Counter(t for row in prepared_b for t in row["useful"])
+    address_df = Counter(t for row in prepared_b for t in row["address_tokens"])
+    char_df = Counter(t for row in prepared_b for t in row["name_grams"])
+    name_idf = {t: math.log(1.0 + n_docs / (1 + count)) for t, count in name_df.items()}
+    address_idf = {t: math.log(1.0 + n_docs / (1 + count)) for t, count in address_df.items()}
+    char_idf = {t: math.log(1.0 + n_docs / (1 + count)) for t, count in char_df.items()}
+
+    def norm(values, weights):
+        return math.sqrt(sum(weights.get(t, 12.0) ** 2 for t in values))
+
+    for row in prepared_a:
+        row["name_norm"] = norm(row["useful"], name_idf)
+        row["address_norm"] = norm(row["address_tokens"], address_idf)
+        row["char_norm"] = norm(row["name_grams"], char_idf)
+    for row in prepared_b:
+        row["name_norm"] = norm(row["useful"], name_idf)
+        row["address_norm"] = norm(row["address_tokens"], address_idf)
+        row["char_norm"] = norm(row["name_grams"], char_idf)
+    return {"name_idf": name_idf, "address_idf": address_idf, "char_idf": char_idf}
+
+
+def sparse_cosine(left, right, left_norm, right_norm, weights):
+    if not left or not right or not left_norm or not right_norm:
+        return 0.0
+    shared = left & right
+    if not shared:
+        return 0.0
+    dot = sum(weights.get(token, 12.0) ** 2 for token in shared)
+    return dot / (left_norm * right_norm)
+
+
+def tfidf_similarities(a, b, profile):
+    name_word = sparse_cosine(a["useful"], b["useful"], a["name_norm"], b["name_norm"], profile["name_idf"])
+    name_char = sparse_cosine(a["name_grams"], b["name_grams"], a["char_norm"], b["char_norm"], profile["char_idf"])
+    address_word = sparse_cosine(a["address_tokens"], b["address_tokens"], a["address_norm"], b["address_norm"], profile["address_idf"])
+    address_exact = float(bool(a["address"] and a["address"] == b["address"]))
+    return name_word, name_char, address_word, address_exact
+
+
+def rank_candidates(row, a, prepared_b, index, profile, prefilter_top_k, top_k):
+    """Baseline block, then IDF name/address cosine reranking of a small shortlist."""
+    candidates = candidate_ids(row, index)
+    if not candidates:
+        return []
+    shortlist = heapq.nlargest(
+        prefilter_top_k,
+        ((quick_score(a, prepared_b[j]), j) for j in candidates),
+    )
+    reranked = []
+    for baseline_score, j in shortlist:
+        similarities = tfidf_similarities(a, prepared_b[j], profile)
+        score = (2.0 * similarities[0] + 4.0 * similarities[1]
+                 + 2.0 * similarities[2] + 3.0 * similarities[3])
+        reranked.append((score, j, similarities))
+    selected = heapq.nlargest(top_k, reranked, key=lambda item: (item[0], item[1]))
+    if not selected:
+        return []
+    best_score = selected[0][0]
+    return [(j, score, rank, best_score - score, similarities)
+            for rank, (score, j, similarities) in enumerate(selected, start=1)]
+
+
 def ratio(a: str, b: str) -> float:
     if not a or not b:
         return 0.0
     return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
 
 
-def pair_features(pa, pb, quick, rank, gap):
+def pair_features(pa, pb, quick, rank, gap, similarities):
     """Compact feature vector used by the exported offline classifier."""
     at, bt = pa["tokens"], pb["tokens"]
     shared, union = at & bt, at | bt
@@ -264,6 +335,7 @@ def pair_features(pa, pb, quick, rank, gap):
         quick, rank, gap,
         float(not bool(pa["name"])), float(not bool(pb["name"])),
         float(not bool(pa["address"])), float(not bool(pb["address"])),
+        *similarities,
     ]
 
 
@@ -290,18 +362,17 @@ def reconcile(a_path: str, b_path: str, output_path: str):
     prepared_a = [prepare(row) for row in a_rows]
     prepared_b = [prepare(row) for row in b_rows]
     index = build_candidate_index(b_rows)
+    profile = build_tfidf_profile(prepared_a, prepared_b)
     with Path(__file__).with_name("matcher.json").open(encoding="utf-8") as f:
         model = json.load(f)
     top_k, threshold = model["top_k"], model["threshold"]
+    prefilter_top_k = model["prefilter_top_k"]
     result = []
     for i, arow in enumerate(a_rows):
-        cand = candidate_ids(arow, index)
-        if not cand:
-            continue
-        top = heapq.nlargest(top_k, ((quick_score(prepared_a[i], prepared_b[j]), j) for j in cand))
-        best_quick = top[0][0]
-        for rank, (quick, j) in enumerate(top, 1):
-            features = pair_features(prepared_a[i], prepared_b[j], quick, rank, best_quick - quick)
+        ranked = rank_candidates(arow, prepared_a[i], prepared_b, index, profile,
+                                 prefilter_top_k, top_k)
+        for j, quick, rank, gap, similarities in ranked:
+            features = pair_features(prepared_a[i], prepared_b[j], quick, rank, gap, similarities)
             if predict_probability(features, model) >= threshold:
                 result.append((arow["record_id"], b_rows[j]["record_id"]))
     with open(output_path, "w", newline="", encoding="utf-8") as f:

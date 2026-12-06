@@ -18,7 +18,7 @@ from sklearn.model_selection import GroupKFold
 import reconcile
 
 
-def make_training_data(a_path: str, b_path: str, key_path: str, top_k: int):
+def make_training_data(a_path: str, b_path: str, key_path: str, top_k: int, prefilter_top_k: int):
     a_rows, b_rows = reconcile.read_rows(a_path), reconcile.read_rows(b_path)
     keys = reconcile.read_rows(key_path)
     labeled_a = {row["a_record_id"] for row in keys}
@@ -29,20 +29,19 @@ def make_training_data(a_path: str, b_path: str, key_path: str, top_k: int):
     prepared_a = [reconcile.prepare(row) for row in a_rows]
     prepared_b = [reconcile.prepare(row) for row in b_rows]
     candidate_index = reconcile.build_candidate_index(b_rows)
+    profile = reconcile.build_tfidf_profile(prepared_a, prepared_b)
     features, labels, groups, pair_ids = [], [], [], []
 
     for a_id in sorted(labeled_a):
         i = a_index[a_id]
-        candidates = reconcile.candidate_ids(a_rows[i], candidate_index)
-        ranked = sorted(
-            ((reconcile.quick_score(prepared_a[i], prepared_b[j]), j) for j in candidates),
-            reverse=True,
-        )[:top_k]
-        best_quick = ranked[0][0] if ranked else 0.0
-        for rank, (quick, j) in enumerate(ranked, start=1):
+        ranked = reconcile.rank_candidates(
+            a_rows[i], prepared_a[i], prepared_b, candidate_index, profile,
+            prefilter_top_k, top_k,
+        )
+        for j, quick, rank, gap, similarities in ranked:
             b_id = b_rows[j]["record_id"]
             features.append(reconcile.pair_features(
-                prepared_a[i], prepared_b[j], quick, rank, best_quick - quick
+                prepared_a[i], prepared_b[j], quick, rank, gap, similarities
             ))
             labels.append(int((a_id, b_id) in gold))
             groups.append(a_id)
@@ -69,7 +68,7 @@ def metrics_at_threshold(probabilities, labels, pair_ids, gold, threshold):
     }
 
 
-def export_model(classifier, threshold, top_k, path, cv_metrics, row_count):
+def export_model(classifier, threshold, top_k, prefilter_top_k, path, cv_metrics, row_count):
     trees = []
     for predictor_group in classifier._predictors:
         nodes = predictor_group[0].nodes
@@ -86,8 +85,9 @@ def export_model(classifier, threshold, top_k, path, cv_metrics, row_count):
         ])
     output = {
         "model": "HistGradientBoostingClassifier",
-        "feature_count": 35,
+        "feature_count": 39,
         "top_k": top_k,
+        "prefilter_top_k": prefilter_top_k,
         "threshold": threshold,
         "base_score": float(classifier._baseline_prediction[0, 0]),
         "trees": trees,
@@ -104,10 +104,11 @@ def main():
     parser.add_argument("--key", default="data/sample_key.csv")
     parser.add_argument("--model", default="matcher.json")
     parser.add_argument("--top-k", type=int, default=12)
+    parser.add_argument("--prefilter-top-k", type=int, default=40)
     args = parser.parse_args()
 
     X, y, groups, pair_ids, gold, labeled_count = make_training_data(
-        args.a, args.b, args.key, args.top_k
+        args.a, args.b, args.key, args.top_k, args.prefilter_top_k
     )
     oof = np.zeros(len(y), dtype=np.float64)
     cv = GroupKFold(n_splits=5)
@@ -134,7 +135,8 @@ def main():
         l2_regularization=3.0, random_state=42,
     )
     final_model.fit(X, y)
-    export_model(final_model, cv_metrics["threshold"], args.top_k, args.model, cv_metrics, len(X))
+    export_model(final_model, cv_metrics["threshold"], args.top_k, args.prefilter_top_k,
+                 args.model, cv_metrics, len(X))
     exported = json.loads(Path(args.model).read_text(encoding="utf-8"))
     portable = np.asarray([
         reconcile.predict_probability(row.tolist(), exported) for row in X[: min(256, len(X))]
