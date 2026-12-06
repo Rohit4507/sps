@@ -1,0 +1,6 @@
+{
+  "expected_precision": 0.9685,
+  "expected_recall": 0.8393,
+  "expected_f1": 0.8993,
+  "how_you_measured": "Grouped 5-fold out-of-fold validation by A record using the 2,500 distinct labeled A rows in sample_key.csv. The matcher generated and ranked candidates without using labels for the held-out fold; at the threshold selected from pooled out-of-fold predictions it returned 1,429 pairs, 1,384 correct, against 1,649 labeled pairs: precision 0.9685, recall 0.8393, F1 0.8993. Threshold selection on these folds can make the estimate mildly optimistic; hidden-test performance may differ."
+}
